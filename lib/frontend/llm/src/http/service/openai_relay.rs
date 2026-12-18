@@ -4,7 +4,6 @@
 //! Direct OpenAI HTTP. Read the model for routing and streaming mode for request
 //! metrics. Forward both bodies unchanged.
 
-use dynamo_model_card::endpoint_type::EndpointType;
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{
@@ -18,7 +17,7 @@ use axum::{
 use dynamo_backend_common::experimental::frames::{Frame, FrameKind, RequestHead, call};
 use dynamo_http_server::request::get_body_limit;
 use dynamo_metrics::request::{Endpoint, ErrorType};
-use dynamo_model_card::model_type::ModelType;
+use dynamo_model_card::{endpoint_type::EndpointType, model_type::ModelType};
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, RequestStream};
 use futures::{StreamExt, stream};
 
@@ -28,12 +27,43 @@ use super::{
     service_v2::State as Service,
 };
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Route {
-    service: Arc<Service>,
+    endpoint_type: EndpointType,
     path: &'static str,
     model_type: ModelType,
     endpoint: Endpoint,
+}
+
+const ROUTES: [Route; 4] = [
+    Route {
+        endpoint_type: EndpointType::Chat,
+        path: "/v1/chat/completions",
+        model_type: ModelType::Chat,
+        endpoint: Endpoint::ChatCompletions,
+    },
+    Route {
+        endpoint_type: EndpointType::Completion,
+        path: "/v1/completions",
+        model_type: ModelType::Completions,
+        endpoint: Endpoint::Completions,
+    },
+    Route {
+        endpoint_type: EndpointType::Audios,
+        path: "/v1/audio/speech",
+        model_type: ModelType::Audios,
+        endpoint: Endpoint::Audios,
+    },
+    Route {
+        endpoint_type: EndpointType::Transcriptions,
+        path: "/v1/audio/transcriptions",
+        model_type: ModelType::Transcriptions,
+        endpoint: Endpoint::Transcriptions,
+    },
+];
+
+pub(crate) fn model_types() -> ModelType {
+    ROUTES.iter().map(|route| route.model_type).collect()
 }
 
 pub(super) fn mount(
@@ -46,55 +76,22 @@ pub(super) fn mount(
         !service.media_rejection().enabled(),
         "The OpenAI relay cannot enforce media rejection"
     );
-    let route = |path: &'static str, alias: Option<String>, model_type, endpoint| {
-        let local = alias.as_deref().unwrap_or(path);
+    for route in ROUTES {
+        let local = match route.endpoint_type {
+            EndpointType::Chat => chat_path.as_deref(),
+            EndpointType::Completion => completion_path.as_deref(),
+            _ => None,
+        }
+        .unwrap_or(route.path);
         let router = Router::new()
             .route(local, post(forward))
             .layer(DefaultBodyLimit::max(get_body_limit()))
-            .with_state(Route {
-                service: service.clone(),
-                path,
-                model_type,
-                endpoint,
-            });
-        (vec![RouteDoc::new(Method::POST, local)], router)
-    };
-    routes.insert(
-        EndpointType::Chat,
-        route(
-            "/v1/chat/completions",
-            chat_path,
-            ModelType::Chat,
-            Endpoint::ChatCompletions,
-        ),
-    );
-    routes.insert(
-        EndpointType::Completion,
-        route(
-            "/v1/completions",
-            completion_path,
-            ModelType::Completions,
-            Endpoint::Completions,
-        ),
-    );
-    routes.insert(
-        EndpointType::Audios,
-        route(
-            "/v1/audio/speech",
-            None,
-            ModelType::Audios,
-            Endpoint::Audios,
-        ),
-    );
-    routes.insert(
-        EndpointType::Transcriptions,
-        route(
-            "/v1/audio/transcriptions",
-            None,
-            ModelType::Transcriptions,
-            Endpoint::Transcriptions,
-        ),
-    );
+            .with_state((service.clone(), route));
+        routes.insert(
+            route.endpoint_type,
+            (vec![RouteDoc::new(Method::POST, local)], router),
+        );
+    }
     Ok(())
 }
 
@@ -130,8 +127,10 @@ async fn transcription_metadata(request: Request) -> Result<Metadata, ErrorRespo
     Ok(metadata)
 }
 
-async fn forward(State(route): State<Route>, request: Request) -> Result<Response, ErrorResponse> {
-    let state = route.service;
+async fn forward(
+    State((state, route)): State<(Arc<Service>, Route)>,
+    request: Request,
+) -> Result<Response, ErrorResponse> {
     openai::check_ready(&state)?;
     let (mut parts, body) = request.into_parts();
     let headers = std::mem::take(&mut parts.headers);

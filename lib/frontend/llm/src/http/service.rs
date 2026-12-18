@@ -24,7 +24,7 @@ mod image_edits;
 mod image_omission;
 pub mod metadata;
 mod openai;
-mod openai_relay;
+pub(crate) mod openai_relay;
 mod transcriptions;
 
 pub mod busy_threshold;
